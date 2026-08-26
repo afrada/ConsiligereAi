@@ -1,216 +1,69 @@
-// server.js
 const express = require("express");
-const axios = require("axios");
 const path = require("path");
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = Number.parseInt(process.env.PORT || "3000", 10);
+const AI_API_URL = "https://gateway.gencipta.com/api/ai/groq";
+const AI_API_KEY = process.env.GENCIPTA_API_KEY;
+const AI_MODEL = "openai/gpt-oss-120b";
+const AI_SYSTEM_PROMPT = "Nama Anda Adalah ConsigliereAi";
+const chatHistories = new Map();
 
-// Middleware
-app.use(express.json());
+app.use(express.json({ limit: "32kb" }));
 app.use(express.static(path.join(__dirname, "public")));
 
-// Penyimpanan riwayat percakapan per session (berdasarkan IP)
-const chatHistories = {};
+function getSessionId(req) {
+  return req.headers["x-forwarded-for"]?.split(",")[0].trim() || req.socket.remoteAddress || "anonymous";
+}
 
-// Konfigurasi API Copilot
-const COPILOT_API_URL = "https://api.obscuraworks.org/api/ai/copilot";
-const COPILOT_API_KEY = "Bearer obs-N9GacfsE5SDVNuAMk4Wu"; // Ganti jika perlu
+function buildPrompt(history, prompt) {
+  const context = history.slice(-8).map((message) => `${message.role === "user" ? "User" : "AI"}: ${message.content}`).join("\n");
+  return `Percakapan Sebelumnya:\n${context || "(Tidak ada percakapan sebelumnya)"}\n\nPesan User Sekarang:\n${prompt}\n\nJawab natural, singkat, dan sesuai konteks.`;
+}
 
-// Helper: mendapatkan identitas unik dari request (IP address atau header)
-const getSessionId = (req) => {
-  // Gunakan IP address atau 'x-forwarded-for' jika ada
-  const ip = req.headers["x-forwarded-for"] || req.socket.remoteAddress;
-  return ip;
-};
+function extractAnswer(payload) {
+  if (typeof payload === "string") return payload;
+  return payload?.answer || payload?.data?.answer || payload?.result || payload?.data?.result || payload?.message || JSON.stringify(payload);
+}
 
-// Helper: membuat pesan konteks dari riwayat
-const buildContextMessage = (history, currentPrompt) => {
-  let contextString = "";
-  if (history && history.length > 0) {
-    // Ambil maksimal 8 pesan terakhir
-    const recent = history.slice(-8);
-    contextString = recent
-      .map((msg) => `${msg.role === "user" ? "User" : "AI"}: ${msg.content}`)
-      .join("\n");
-  }
+async function requestAI(prompt) {
+  if (!AI_API_KEY) throw Object.assign(new Error("GENCIPTA_API_KEY belum dikonfigurasi."), { status: 500 });
 
-  // Tambahkan pesan user saat ini
-  return `Percakapan Sebelumnya:\n${contextString || "(Tidak ada percakapan sebelumnya)"}\n\nPesan User Sekarang:\n${currentPrompt}\n\nJawab natural, singkat, dan sesuai konteks.`;
-};
-
-// Endpoint utama AI
-app.post("/api/getsuzoai", async (req, res) => {
-  const { prompt } = req.body;
-  if (!prompt) {
-    return res.status(400).send("Prompt required");
-  }
-
-  const sessionId = getSessionId(req);
-
-  // Inisialisasi riwayat jika belum ada
-  if (!chatHistories[sessionId]) {
-    chatHistories[sessionId] = [];
-  }
-
-  // Simpan pesan user
-  chatHistories[sessionId].push({
-    role: "user",
-    content: prompt,
+  const params = new URLSearchParams({ prompt, model: AI_MODEL, system: AI_SYSTEM_PROMPT });
+  const response = await fetch(`${AI_API_URL}?${params}`, {
+    method: "GET",
+    headers: {
+      Accept: "application/json, image/*, audio/*, video/*, application/pdf, application/zip, text/html, */*",
+      Authorization: `Bearer ${AI_API_KEY}`,
+    },
+    signal: AbortSignal.timeout(30000),
   });
 
-  // Bangun pesan konteks
-  const finalPrompt = buildContextMessage(chatHistories[sessionId], prompt);
+  const contentType = response.headers.get("content-type") || "";
+  const payload = contentType.includes("application/json") ? await response.json() : await response.text();
+  if (!response.ok) throw Object.assign(new Error(`Gencipta API HTTP ${response.status}`), { status: response.status, details: payload });
+  return extractAnswer(payload);
+}
+
+app.post("/api/getsuzoai", async (req, res) => {
+  const prompt = req.body?.prompt;
+  if (typeof prompt !== "string" || !prompt.trim()) return res.status(400).send("Prompt required");
+
+  const sessionId = getSessionId(req);
+  const history = chatHistories.get(sessionId) || [];
+  const cleanPrompt = prompt.trim();
 
   try {
-    // Panggil API Copilot
-    const response = await axios.post(
-      COPILOT_API_URL,
-      {
-        message: finalPrompt,
-        model: "default",
-      },
-      {
-        headers: {
-          Accept: "application/json",
-          Authorization: COPILOT_API_KEY,
-          "Content-Type": "application/json",
-        },
-        timeout: 30000, // 30 detik timeout
-      },
-    );
-
-    // Ekstrak respons AI
-    let aiResponse = "Maaf, format respons tidak dikenali.";
-    let citations = [];
-
-    if (response.data?.status === true && response.data?.data) {
-      aiResponse = response.data.data.answer || aiResponse;
-      citations = response.data.data.citations || [];
-    } else if (typeof response.data === "string") {
-      aiResponse = response.data;
-    } else if (response.data?.result) {
-      aiResponse = response.data.result;
-    } else if (response.data?.message) {
-      aiResponse = response.data.message;
-    }
-
-    // Ringkas respons untuk disimpan ke riwayat (opsional, agar tidak terlalu panjang)
-    const shortAI = aiResponse.replace(/\n/g, " ").split(".")[0].slice(0, 120);
-
-    // Simpan respons AI ke riwayat
-    chatHistories[sessionId].push({
-      role: "assistant",
-      content: shortAI,
-    });
-
-    // Batasi riwayat maksimal 8 pesan terakhir
-    if (chatHistories[sessionId].length > 8) {
-      chatHistories[sessionId] = chatHistories[sessionId].slice(-8);
-    }
-
-    // Format teks (opsional: ubah markdown sederhana)
-    let formattedText = aiResponse
-      .replace(/^#+\s*(.*)$/gm, "*$1*")
-      .replaceAll("**", "*");
-
-    // Tambahkan sumber referensi jika ada
-    let sourcesText = "";
-    if (citations && citations.length > 0) {
-      sourcesText = "\n\n*Sumber Referensi:*";
-      citations.slice(0, 3).forEach((cit, index) => {
-        if (cit.title && cit.url) {
-          sourcesText += `\n${index + 1}. *${cit.title}* _${cit.url}_`;
-        }
-      });
-    }
-
-    const finalMessage = formattedText + sourcesText;
-    res.send(finalMessage.trim());
+    const answer = await requestAI(buildPrompt(history, cleanPrompt));
+    chatHistories.set(sessionId, [...history, { role: "user", content: cleanPrompt }, { role: "assistant", content: answer }].slice(-8));
+    return res.type("text/plain").send(answer.trim());
   } catch (error) {
-    console.error("Error calling Copilot API:", error.message);
-
-    // Tangani error timeout / payload terlalu besar
-    if (
-      error.code === "ECONNABORTED" ||
-      (error.response && error.response.status === 413) ||
-      (error.response &&
-        error.response.data &&
-        JSON.stringify(error.response.data)
-          .toLowerCase()
-          .includes("terlalu panjang"))
-    ) {
-      // Hapus riwayat session untuk reset konteks
-      delete chatHistories[sessionId];
-
-      try {
-        // Kirim ulang hanya dengan prompt sederhana tanpa riwayat
-        const retryPrompt = `User:\n${prompt}\n\nJawab natural dan singkat.`;
-        const retryResponse = await axios.post(
-          COPILOT_API_URL,
-          { message: retryPrompt, model: "default" },
-          {
-            headers: {
-              Accept: "application/json",
-              Authorization: COPILOT_API_KEY,
-              "Content-Type": "application/json",
-            },
-            timeout: 30000,
-          },
-        );
-
-        let retryAnswer = "Berhasil reconnect tetapi respons kosong.";
-        let retryCitations = [];
-        if (retryResponse.data?.status === true && retryResponse.data?.data) {
-          retryAnswer = retryResponse.data.data.answer || retryAnswer;
-          retryCitations = retryResponse.data.data.citations || [];
-        } else if (typeof retryResponse.data === "string") {
-          retryAnswer = retryResponse.data;
-        }
-
-        // Simpan riwayat baru (hanya pesan ini)
-        chatHistories[sessionId] = [
-          { role: "user", content: prompt },
-          {
-            role: "assistant",
-            content: retryAnswer
-              .replace(/\n/g, " ")
-              .split(".")[0]
-              .slice(0, 120),
-          },
-        ];
-
-        let retryFormatted = retryAnswer
-          .replace(/^#+\s*(.*)$/gm, "*$1*")
-          .replaceAll("**", "*");
-
-        let retrySources = "";
-        if (retryCitations && retryCitations.length > 0) {
-          retrySources = "\n\n*Sumber Referensi:*";
-          retryCitations.slice(0, 3).forEach((cit, index) => {
-            if (cit.title && cit.url) {
-              retrySources += `\n${index + 1}. *${cit.title}* _${cit.url}_`;
-            }
-          });
-        }
-
-        return res.send(retryFormatted + retrySources);
-      } catch (retryErr) {
-        console.error("Retry error:", retryErr.message);
-        return res
-          .status(500)
-          .send(
-            "Context berhasil direset tetapi gagal reconnect ke AI server.",
-          );
-      }
-    }
-
-    // Error lain
-    res.status(500).send("Terjadi kesalahan koneksi ke server AI.");
+    console.error("Error calling Gencipta API:", error.message);
+    return res.status(error.status || 502).json({ error: "Terjadi kesalahan koneksi ke server AI.", details: process.env.NODE_ENV === "development" ? error.details : undefined });
   }
 });
 
-// Jalankan server
-app.listen(PORT, "0.0.0.0", () => {
-  console.log(`✅ Server running on port ${PORT}`);
-});
+app.get("/", (req, res) => res.sendFile(path.join(__dirname, "public", "index.html")));
+app.use((req, res) => res.status(404).sendFile(path.join(__dirname, "public", "index.html")));
+
+app.listen(PORT, "0.0.0.0", () => console.log(`✅ Server running on port ${PORT}`));
