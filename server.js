@@ -23,7 +23,15 @@ function buildPrompt(history, prompt) {
 
 function extractAnswer(payload) {
   if (typeof payload === "string") return payload;
-  return payload?.answer || payload?.data?.answer || payload?.result || payload?.data?.result || payload?.message || JSON.stringify(payload);
+  return (
+    payload?.data?.answer ||
+    (typeof payload?.data === "string" ? payload.data : null) ||
+    payload?.answer ||
+    payload?.result ||
+    payload?.data?.result ||
+    payload?.message ||
+    "Maaf, respons AI kosong."
+  );
 }
 
 async function requestAI(prompt) {
