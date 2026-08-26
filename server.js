@@ -4,7 +4,7 @@ const path = require("path");
 const app = express();
 const PORT = Number.parseInt(process.env.PORT || "3000", 10);
 const AI_API_URL = "https://gateway.gencipta.com/api/ai/groq";
-const AI_API_KEY = process.env.GENCIPTA_API_KEY;
+const AI_API_KEY = "gencipta_live_dWSdI_WQC3Ox2LS5I_CncOAtloutjYhi";
 const AI_MODEL = "openai/gpt-oss-120b";
 const AI_SYSTEM_PROMPT = "Nama Anda Adalah ConsigliereAi";
 const chatHistories = new Map();
@@ -27,8 +27,6 @@ function extractAnswer(payload) {
 }
 
 async function requestAI(prompt) {
-  if (!AI_API_KEY) throw Object.assign(new Error("GENCIPTA_API_KEY belum dikonfigurasi."), { status: 500 });
-
   const params = new URLSearchParams({ prompt, model: AI_MODEL, system: AI_SYSTEM_PROMPT });
   const response = await fetch(`${AI_API_URL}?${params}`, {
     method: "GET",
